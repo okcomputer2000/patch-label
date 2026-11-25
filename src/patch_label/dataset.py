@@ -29,6 +29,22 @@ def discover_examples(dataset_dir: Path) -> list[Example]:
         raise DatasetError(f"Dataset directory does not exist: {dataset_dir}")
 
     examples: list[Example] = []
+    sample_pattern = re.compile(r"^[A-Za-z0-9]+_(?P<project>[A-Za-z]+)-(?P<bug_id>\d+).*_P\d+$")
+    sample_directories = [path for path in dataset_dir.iterdir() if path.is_dir()
+                          and sample_pattern.fullmatch(path.name)]
+    if sample_directories:
+        for directory in sorted(sample_directories):
+            match = sample_pattern.fullmatch(directory.name)
+            patches = [path for path in directory.iterdir() if path.suffix in {".patch", ".txt"}]
+            if len(patches) != 1:
+                raise DatasetError(f"Expected one patch in {directory}; found {len(patches)}")
+            examples.append(Example("D4JV1.2", match.group("project"), int(match.group("bug_id")),
+                                    directory, patches[0], sample_id=directory.name))
+        unexpected = [path.name for path in dataset_dir.iterdir()
+                      if path.is_dir() and path not in sample_directories]
+        if unexpected:
+            raise DatasetError(f"Unrecognized dataset sample directories: {unexpected}")
+        return examples
     for patch_file in dataset_dir.glob("*/*/thinkrepair.patch"):
         match = EXAMPLE_RE.fullmatch(patch_file.parent.name)
         if match is None:

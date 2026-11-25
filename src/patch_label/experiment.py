@@ -16,7 +16,7 @@ from .graph import enumerate_static_paths, label_graph
 from .io import read_json, read_json_gz, write_json, write_json_gz
 from .java_helper import build_bootstrap_support, build_helper, install_runtime_support
 from .models import Example, Phase, TestCase, TestResult
-from .patching import apply_context_patch, class_source_candidates
+from .patching import apply_context_patch, class_source_candidates, dataset_patch_classes
 from .process import CommandError, run_command
 from .test_discovery import discover_test_cases
 from .report import write_human_reports
@@ -41,6 +41,9 @@ class ExperimentConfig:
     resume: bool = True
     expected_defects4j_tag: str | None = None
     java_major: int = 11
+    passing_test_fraction: float | None = None
+    sampling_seed: int = 20261122
+    baseline_timeout: float = 3600
 
 
 class ExperimentError(RuntimeError):
@@ -110,10 +113,12 @@ class ExperimentRunner:
             value = getattr(config, name)
             if value is not None and value < 1:
                 raise ExperimentError(f"{name} must be at least 1")
-        for name in ("compile_timeout", "test_timeout", "discovery_timeout"):
+        for name in ("compile_timeout", "test_timeout", "discovery_timeout", "baseline_timeout"):
             if getattr(config, name) <= 0:
                 raise ExperimentError(f"{name} must be positive")
         self.config = config
+        if config.passing_test_fraction is not None and not 0 <= config.passing_test_fraction <= 1:
+            raise ExperimentError("passing_test_fraction must be between 0 and 1")
         self.d4j = Defects4J(config.defects4j_dir, java_major=config.java_major,
                              state_dir=config.state_dir)
         if config.expected_defects4j_tag is not None:
@@ -163,6 +168,9 @@ class ExperimentRunner:
             "java_home": str(self.d4j.java_home),
             "java_version": java_version,
             "test_scope": self.config.test_scope,
+            "passing_test_fraction": self.config.passing_test_fraction,
+            "sampling_seed": self.config.sampling_seed,
+            "baseline_timeout": self.config.baseline_timeout,
             "test_selection_policy": POLICY_VERSION,
             "max_tests": self.config.max_tests,
             "compile_timeout": self.config.compile_timeout,
@@ -216,6 +224,11 @@ class ExperimentRunner:
         output_dir.mkdir(parents=True, exist_ok=True)
         write_json(manifest_file, {"schema_version": "2.0", "run_fingerprint": fingerprint})
         metadata = self._metadata(checkout)
+        if example.sample_id:
+            metadata["classes.modified.defects4j"] = list(metadata["classes.modified"])
+            metadata["classes.modified"] = sorted(set(metadata["classes.modified"]) | set(
+                dataset_patch_classes(example.patch_file, checkout, metadata["dir.src.classes"])
+            ))
         metadata["patch_label.checkout"] = str(checkout.resolve())
         if metadata.get("dir.src.classes"):
             metadata["patch_label.source_root"] = str(
@@ -224,6 +237,10 @@ class ExperimentRunner:
 
         selection = self._select_test_scope(example, checkout, metadata, output_dir)
         metadata["patch_label.test_scope"] = selection["effective_scope"]
+        if "selected_tests" in selection:
+            metadata["patch_label.selected_tests"] = selection["selected_tests"]
+            metadata["patch_label.discovery_errors"] = selection.get("discovery_errors", [])
+            metadata["patch_label.discovery_skips"] = selection.get("discovery_skips", [])
         write_json(output_dir / "control-flow-decision.json", selection)
 
         patch_manifest: dict[str, Any] | None = None
@@ -345,6 +362,8 @@ class ExperimentRunner:
             "configuration": {
                 "test_scope": selection["effective_scope"],
                 "requested_test_scope": self.config.test_scope,
+                "passing_test_fraction": self.config.passing_test_fraction,
+                "sampling_seed": self.config.sampling_seed,
                 "max_tests": self.config.max_tests,
                 "max_loop_visits": self.config.max_loop_visits,
                 "max_paths_per_method": self.config.max_paths_per_method,
@@ -412,6 +431,10 @@ class ExperimentRunner:
             )
             apply_context_patch(example.patch_file, candidates)
         restored = self._metadata(checkout)
+        if example.sample_id:
+            restored["classes.modified"] = sorted(set(restored["classes.modified"]) | set(
+                dataset_patch_classes(example.patch_file, checkout, restored["dir.src.classes"])
+            ))
         for key in ("dir.bin.classes", "classes.modified"):
             if restored[key] != metadata[key]:
                 raise ExperimentError(f"Metadata changed while restoring {example.key}: {key}")
@@ -426,6 +449,9 @@ class ExperimentRunner:
     def _select_test_scope(
         self, example: Example, checkout: Path, metadata: dict[str, Any], output_dir: Path,
     ) -> dict[str, Any]:
+        if self.config.passing_test_fraction is not None:
+            from .sampling import build_paired_selection
+            return build_paired_selection(self, example, checkout, metadata, output_dir)
         if self.config.test_scope != "auto":
             return {"policy": POLICY_VERSION, "status": "explicit_override",
                     "effective_scope": self.config.test_scope,
@@ -558,6 +584,10 @@ class ExperimentRunner:
     def _discover_tests(
         self, checkout: Path, metadata: dict[str, Any]
     ) -> tuple[list[TestCase], list[dict[str, str]], list[dict[str, str]]]:
+        if "patch_label.selected_tests" in metadata:
+            return ([TestCase(**test) for test in metadata["patch_label.selected_tests"]],
+                    metadata.get("patch_label.discovery_errors", []),
+                    metadata.get("patch_label.discovery_skips", []))
         property_name = {
             "all": "tests.all",
             "relevant": "tests.relevant",

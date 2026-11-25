@@ -29,6 +29,7 @@ def _read_source_lines(source_file: Path) -> tuple[list[str], str]:
 class Hunk:
     header: str
     lines: tuple[str, ...]
+    source_path: str | None = None
 
     @property
     def old_lines(self) -> tuple[str, ...]:
@@ -44,10 +45,20 @@ def parse_unified_patch(patch_file: Path) -> list[Hunk]:
     hunks: list[Hunk] = []
     header: str | None = None
     lines: list[str] = []
+    source_path: str | None = None
     for raw_line in text.splitlines(keepends=True):
+        if raw_line.startswith(("--- ", "diff --git ", "index ")):
+            if header is not None:
+                hunks.append(Hunk(header, tuple(lines), source_path))
+                header, lines = None, []
+            if raw_line.startswith("--- "):
+                source_path = raw_line[4:].strip().split("\t")[0]
+            continue
+        if raw_line.startswith("+++ "):
+            continue
         if raw_line.startswith("@@ "):
             if header is not None:
-                hunks.append(Hunk(header, tuple(lines)))
+                hunks.append(Hunk(header, tuple(lines), source_path))
             header = raw_line.rstrip("\r\n")
             if HUNK_RE.match(header) is None:
                 raise PatchApplyError(f"Unsupported hunk header in {patch_file}: {header}")
@@ -55,11 +66,13 @@ def parse_unified_patch(patch_file: Path) -> list[Hunk]:
         elif header is not None:
             if raw_line.startswith("\\ No newline at end of file"):
                 continue
+            if not raw_line.strip() and raw_line[:1] not in {" ", "+", "-"}:
+                continue  # Trailing blank separator outside the unified hunk.
             if raw_line[:1] not in {" ", "+", "-"}:
                 raise PatchApplyError(f"Unsupported patch line in {patch_file}: {raw_line!r}")
             lines.append(raw_line)
     if header is not None:
-        hunks.append(Hunk(header, tuple(lines)))
+        hunks.append(Hunk(header, tuple(lines), source_path))
     if not hunks:
         raise PatchApplyError(f"No hunks found in {patch_file}")
     return hunks
@@ -72,11 +85,11 @@ def _normalized(line: str) -> str:
 def _find_matches(source: list[str], needle: tuple[str, ...], normalized: bool) -> list[int]:
     if not needle:
         return []
-    expected = [_normalized(line) for line in needle] if normalized else list(needle)
+    expected = [_normalized(line) for line in needle] if normalized else [line.rstrip("\r\n") for line in needle]
     matches: list[int] = []
     for start in range(0, len(source) - len(needle) + 1):
         candidate = source[start : start + len(needle)]
-        actual = [_normalized(line) for line in candidate] if normalized else candidate
+        actual = [_normalized(line) for line in candidate] if normalized else [line.rstrip("\r\n") for line in candidate]
         if actual == expected:
             matches.append(start)
     return matches
@@ -96,10 +109,21 @@ def apply_context_patch(patch_file: Path, source_files: list[Path]) -> dict[str,
     touched: set[Path] = set()
     for hunk_number, hunk in enumerate(hunks, start=1):
         candidates: list[tuple[Path, int, str]] = []
-        for source_file, source in contents.items():
+        restricted = contents
+        if hunk.source_path:
+            hint = hunk.source_path.lstrip("/")
+            if hint.startswith(("a/", "b/")):
+                hint = hint[2:]
+            if "/buggy/" in hint:
+                hint = hint.split("/buggy/", 1)[1]
+            matching = {path: source for path, source in contents.items()
+                        if path.as_posix().endswith("/" + hint)}
+            if matching:
+                restricted = matching
+        for source_file, source in restricted.items():
             candidates.extend((source_file, start, "exact") for start in _find_matches(source, hunk.old_lines, False))
         if not candidates:
-            for source_file, source in contents.items():
+            for source_file, source in restricted.items():
                 candidates.extend(
                     (source_file, start, "whitespace-normalized")
                     for start in _find_matches(source, hunk.old_lines, True)
@@ -144,3 +168,26 @@ def class_source_candidates(checkout: Path, source_dir: str, class_names: list[s
     if candidates:
         return candidates
     return sorted(root.rglob("*.java"))
+
+
+def dataset_patch_classes(patch_file: Path, checkout: Path, source_dir: str) -> list[str]:
+    """Resolve dataset_1 file headers without trusting absolute/traversal paths."""
+    root = (checkout / source_dir).resolve()
+    result = set()
+    for hunk in parse_unified_patch(patch_file):
+        if not hunk.source_path:
+            raise PatchApplyError("Dataset patch must identify each source file")
+        parts = Path(hunk.source_path.replace("\\", "/")).as_posix().split("/")
+        matches = []
+        for index in range(len(parts)):
+            suffix = Path(*parts[index:])
+            if suffix.is_absolute() or ".." in suffix.parts:
+                continue
+            candidate = (root / suffix).resolve()
+            if candidate.is_relative_to(root) and candidate.is_file() and candidate.suffix == ".java":
+                matches.append(candidate)
+        matches = sorted(set(matches))
+        if len(matches) != 1:
+            raise PatchApplyError(f"Cannot uniquely resolve patch source: {hunk.source_path}")
+        result.add(matches[0].relative_to(root).with_suffix("").as_posix().replace("/", "."))
+    return sorted(result)

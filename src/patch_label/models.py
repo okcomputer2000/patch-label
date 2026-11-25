@@ -14,10 +14,11 @@ class Example:
     bug_id: int
     directory: Path
     patch_file: Path
+    sample_id: str | None = None
 
     @property
     def key(self) -> str:
-        return f"{self.project}-{self.bug_id}"
+        return self.sample_id or f"{self.project}-{self.bug_id}"
 
     def to_dict(self) -> dict[str, Any]:
         return {

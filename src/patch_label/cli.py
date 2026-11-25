@@ -96,6 +96,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--example", action="append", default=[], help="Project-ID or VERSION/Project-ID")
     run.add_argument("--phase", choices=("buggy", "patched", "both"), default="both")
     run.add_argument("--test-scope", choices=("auto", "all", "relevant", "trigger"), default="auto")
+    run.add_argument("--passing-test-fraction", type=float, default=None,
+                     help="Keep failures from either phase and sample this fraction of jointly passing tests")
+    run.add_argument("--sampling-seed", type=int, default=20261122)
+    run.add_argument("--baseline-timeout", type=float, default=3600)
     run.add_argument("--max-tests", type=int)
     run.add_argument("--compile-timeout", type=float, default=1800)
     run.add_argument("--test-timeout", type=float, default=600)
@@ -303,6 +307,9 @@ def command_run(args: argparse.Namespace) -> int:
     config = ExperimentConfig(
         **paths,
         test_scope=args.test_scope,
+        passing_test_fraction=args.passing_test_fraction,
+        sampling_seed=args.sampling_seed,
+        baseline_timeout=args.baseline_timeout,
         max_tests=args.max_tests,
         compile_timeout=args.compile_timeout,
         test_timeout=args.test_timeout,
