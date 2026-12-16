@@ -108,6 +108,8 @@ def apply_context_patch(patch_file: Path, source_files: list[Path]) -> dict[str,
     applied: list[dict[str, object]] = []
     touched: set[Path] = set()
     for hunk_number, hunk in enumerate(hunks, start=1):
+        if hunk.old_lines == hunk.new_lines:
+            continue  # No-op hunk (e.g., encoding artifact in comment)
         candidates: list[tuple[Path, int, str]] = []
         restricted = contents
         if hunk.source_path:
@@ -136,7 +138,14 @@ def apply_context_patch(patch_file: Path, source_files: list[Path]) -> dict[str,
             )
         source_file, start, mode = candidates[0]
         source = contents[source_file]
-        source[start : start + len(hunk.old_lines)] = hunk.new_lines
+        replacement = list(hunk.new_lines)
+        if replacement and hunk.old_lines:
+            orig_last = source[start + len(hunk.old_lines) - 1]
+            if orig_last.endswith("\r\n") and not replacement[-1].endswith(("\r\n", "\n")):
+                replacement[-1] += "\r\n"
+            elif orig_last.endswith("\n") and not replacement[-1].endswith(("\r\n", "\n")):
+                replacement[-1] += "\n"
+        source[start : start + len(hunk.old_lines)] = replacement
         touched.add(source_file)
         applied.append(
             {

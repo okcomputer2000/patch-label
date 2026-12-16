@@ -8,6 +8,7 @@ from pathlib import Path
 from .models import Example
 
 EXAMPLE_RE = re.compile(r"^(?P<project>[A-Za-z][A-Za-z0-9]*)-(?P<bug_id>[0-9]+)$")
+SAMPLE_RE = re.compile(r"^[A-Za-z0-9]+_(?P<project>[A-Za-z]+)-(?P<bug_id>\d+).*_P\d+$")
 PROJECT_REPOS = {
     "Chart": "jfreechart", "Cli": "commons-cli.git", "Closure": "closure-compiler.git",
     "Codec": "commons-codec.git", "Collections": "commons-collections.git",
@@ -23,25 +24,32 @@ class DatasetError(RuntimeError):
     pass
 
 
+def discover_candidate_example(directory: Path) -> Example | None:
+    match = SAMPLE_RE.fullmatch(directory.name)
+    if match is None or not directory.is_dir():
+        return None
+    patches = [path for path in directory.iterdir()
+               if path.suffix in {".patch", ".txt"} and path.is_file()]
+    if len(patches) != 1:
+        raise DatasetError(f"Expected one patch in {directory}; found {len(patches)}")
+    return Example("D4JV1.2", match.group("project"), int(match.group("bug_id")),
+                   directory, patches[0], sample_id=directory.name)
+
+
 def discover_examples(dataset_dir: Path) -> list[Example]:
     dataset_dir = dataset_dir.resolve()
     if not dataset_dir.is_dir():
         raise DatasetError(f"Dataset directory does not exist: {dataset_dir}")
 
     examples: list[Example] = []
-    sample_pattern = re.compile(r"^[A-Za-z0-9]+_(?P<project>[A-Za-z]+)-(?P<bug_id>\d+).*_P\d+$")
-    sample_directories = [path for path in dataset_dir.iterdir() if path.is_dir()
-                          and sample_pattern.fullmatch(path.name)]
-    if sample_directories:
-        for directory in sorted(sample_directories):
-            match = sample_pattern.fullmatch(directory.name)
-            patches = [path for path in directory.iterdir() if path.suffix in {".patch", ".txt"}]
-            if len(patches) != 1:
-                raise DatasetError(f"Expected one patch in {directory}; found {len(patches)}")
-            examples.append(Example("D4JV1.2", match.group("project"), int(match.group("bug_id")),
-                                    directory, patches[0], sample_id=directory.name))
-        unexpected = [path.name for path in dataset_dir.iterdir()
-                      if path.is_dir() and path not in sample_directories]
+    unexpected = []
+    for directory in sorted(path for path in dataset_dir.iterdir() if path.is_dir()):
+        candidate = discover_candidate_example(directory)
+        if candidate is None:
+            unexpected.append(directory.name)
+        else:
+            examples.append(candidate)
+    if examples:
         if unexpected:
             raise DatasetError(f"Unrecognized dataset sample directories: {unexpected}")
         return examples
