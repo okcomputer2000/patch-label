@@ -19,6 +19,7 @@ from patch_label.analyzer import (
     analyze_results,
     load_patch_units,
 )
+from patch_label.experiment import _failure_report_digest
 from patch_label.java_helper import build_helper
 from patch_label.process import run_command
 
@@ -870,6 +871,17 @@ def test_baseline_noise_non_trigger_failures_filtered_while_trigger_failures_pre
         {"path_id": "path:one", "label": "true", "test_id": "sample.FooTest::testRealBug"},
         {"path_id": "path:one", "label": "false", "test_id": "sample.NoiseTest::testSuiteOrder"},
     ]
+    for doc in (buggy_doc, patched_doc):
+        doc["tests"] = [
+            {
+                "test": {"selector": item["test_id"]},
+                "execution_status": "failed",
+                "failure_report_sha256": _failure_report_digest(
+                    f"--- {item['test_id']}\njava.lang.AssertionError: expected 5\n".encode()
+                ),
+            }
+            for item in doc["labels"] if item["label"] == "false"
+        ]
     bf = tmp_path / "buggy.json"
     pf = tmp_path / "patched.json"
     bf.write_text(json.dumps(buggy_doc), encoding="utf-8")
@@ -1048,5 +1060,50 @@ def test_overrepair_ignores_format_and_comment_only_units(tmp_path: Path) -> Non
     assert _is_format_or_comment_only_unit(str_unit) is False
 
 
+@pytest.mark.parametrize("expr", [
+    "2147483647 + 1 < 0", "-3 / 2 == -1", "-3 % 2 == -1",
+    "(byte) 256 == 0", "Math.abs(-2147483648) < 0", "(int)(-1.5) == -1",
+    "3 / -2 == -1", "3 % -2 == 1", "-3 % -2 == -1", "(-2147483648 / -1) == -2147483648",
+    "0xffffffff == -1", "0xffffffffL == 4294967295L", "(char)-1 == 65535",
+    "(short)65535 == -1", "(byte) 128 == -128", "(int)1e12 == 2147483647",
+    "2147483647 + 1L == 2147483648L", "9223372036854775807L + 1L < 0",
+    "Math.abs(-9223372036854775808L) < 0", "65536 * 65536 == 0",
+    "((int) 1 - 2147483647 - 3) == 2147483647",
+])
+def test_java_integer_semantics(tmp_path: Path, expr: str) -> None:
+    for condition, expected in [(expr, z3.sat), (f"!({expr})", z3.unsat)]:
+        status, evidence, _ = _solve_condition(tmp_path, condition)
+        assert status == expected
+        assert evidence[1]["precision"] == "exact_subset"
 
 
+def test_new_branch_reachability_needs_exact_conditions(tmp_path: Path, monkeypatch) -> None:
+    from patch_label import analyzer
+
+    patch = tmp_path / "p.patch"
+    patch.write_text("--- a/Foo.java\n+++ b/Foo.java\n@@ -10 +10 @@\n-old();\n+new();\n")
+    units = load_patch_units(patch)
+    monkeypatch.setattr(analyzer, "_branch_evidence", lambda *_: {"new_branch": True})
+    condition = {"constraint_type": "source_expression", "precision": "abstracted"}
+    monkeypatch.setattr(analyzer, "_path_is_sat", lambda *_: {"sat": True, "edge_constraints": [condition]})
+    assert analyzer._root_cause_test(_document("false"), _document("true"), units)["status"] == "inconclusive"
+    condition["precision"] = "exact_subset"
+    assert analyzer._root_cause_test(_document("false"), _document("true"), units)["status"] == "confirmed"
+
+
+def test_non_trigger_same_test_different_or_missing_report_is_preserved() -> None:
+    from patch_label.analyzer import _filter_baseline_noise_false_labels
+
+    def document(report):
+        doc = _document("false")
+        doc["metadata"] = {"tests.trigger": ["T::original"]}
+        doc["labels"][0]["test_id"] = "T::extra"
+        doc["tests"] = [{"test": {"selector": "T::extra"}, "execution_status": "failed",
+                         "failure_report_sha256": _failure_report_digest(report)}]
+        return doc
+
+    for other in (b"--- T::extra\nNullPointerException\n", b"--- T::extra\n", b""):
+        old = document(b"--- T::extra\nAssertionError\n")
+        new = document(other)
+        assert _filter_baseline_noise_false_labels(old, new) == []
+        assert old["labels"] and new["labels"]

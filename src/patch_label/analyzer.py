@@ -308,17 +308,23 @@ def _filter_baseline_noise_false_labels(
     triggers = _trigger_test_set(buggy) | _trigger_test_set(patched)
     if not triggers:
         return []
-    buggy_false_tests = {
-        _normalize_test_selector(str(item["test_id"]))
-        for item in buggy.get("labels", [])
-        if item.get("label") == "false" and item.get("test_id")
-    }
-    patched_false_tests = {
-        _normalize_test_selector(str(item["test_id"]))
-        for item in patched.get("labels", [])
-        if item.get("label") == "false" and item.get("test_id")
-    }
-    noise_tests = sorted((buggy_false_tests & patched_false_tests) - triggers)
+
+    def reports(doc: dict[str, Any]) -> dict[str, str]:
+        failed = {row.get("test_id") for row in doc.get("labels", []) if row.get("label") == "false"}
+        return {
+            row["test"]["selector"]: row["failure_report_sha256"]
+            for row in doc.get("tests", [])
+            if row.get("execution_status") == "failed" and row.get("failure_report_sha256")
+            and row.get("test", {}).get("selector") in failed
+            and row["test"].get("granularity", "method") == "method"
+            and not any(_normalize_test_selector(name) in triggers for name in row.get("failing_tests", []))
+        }
+
+    before, after = reports(buggy), reports(patched)
+    noise_tests = sorted(
+        name for name, digest in before.items()
+        if _normalize_test_selector(name) not in triggers and after.get(name) == digest
+    )
     if not noise_tests:
         return []
     noise_set = set(noise_tests)
@@ -329,7 +335,7 @@ def _filter_baseline_noise_false_labels(
             if not (
                 item.get("label") == "false"
                 and item.get("test_id")
-                and _normalize_test_selector(str(item["test_id"])) in noise_set
+                and item["test_id"] in noise_set
             )
         ]
     return noise_tests
@@ -953,6 +959,71 @@ def _parse_java_float_literal(text: str, *, hex_float: bool = False) -> Any | No
     return z3.RealVal(f"{frac.numerator}/{frac.denominator}")
 
 
+def _java_integral_width(node: Any, source: bytes) -> int | None:
+    """Width after Java integer promotion. Do not narrow unknown long values."""
+    if node is None:
+        return None
+    if node.type.endswith("_integer_literal"):
+        return 64 if _node_text(node, source).endswith(("l", "L")) else 32
+    if node.type == "character_literal":
+        return 32
+    if node.type in {"parenthesized_expression", "unary_expression"}:
+        return _java_integral_width(_named_child(node), source)
+    if node.type == "binary_expression":
+        left = _java_integral_width(node.child_by_field_name("left"), source)
+        right = _java_integral_width(node.child_by_field_name("right"), source)
+        if _java_operator(node, source) in {"<<", ">>", ">>>"}:
+            return left
+        if 64 in (left, right):
+            return 64
+        return 32 if left == right == 32 else None
+    if node.type == "method_invocation":
+        obj, name, args = _method_call_parts(node, source)
+        if obj is not None and _node_text(obj, source).split(".")[-1] in {"Math", "StrictMath", "FastMath"}:
+            if name == "abs" and len(args) == 1:
+                return _java_integral_width(args[0], source)
+    declared = None
+    if node.type == "cast_expression":
+        declared = node.child_by_field_name("type")
+    elif node.type == "identifier":
+        parent = node.parent
+        while parent and parent.type not in {"method_declaration", "constructor_declaration", "lambda_expression"}:
+            parent = parent.parent
+        params = parent.child_by_field_name("parameters") if parent else None
+        for param in params.named_children if params else ():
+            name = param.child_by_field_name("name")
+            if name and _node_text(name, source) == _node_text(node, source):
+                declared = param.child_by_field_name("type")
+                break
+    if declared:
+        return {"byte": 32, "short": 32, "int": 32, "char": 32, "long": 64}.get(_node_text(declared, source))
+    return None
+
+
+def _signed_integer(value: Any, width: int | None) -> Any:
+    if width is None or not z3.is_int(value):
+        return value
+    half = 1 << (width - 1)
+    return z3.simplify((value + half) % (2 * half) - half)
+
+
+def _integer_cast(value: Any, target: str) -> Any:
+    if z3.is_real(value):
+        # Java first rounds towards zero and saturates to int (or long).
+        limit = 1 << (63 if target == "long" else 31)
+        truncated = z3.If(value < 0, -z3.ToInt(-value), z3.ToInt(value))
+        value = z3.If(value >= limit, limit - 1, z3.If(value < -limit, -limit, truncated))
+    if target == "char":
+        return value % 65536
+    return _signed_integer(value, {"byte": 8, "short": 16, "int": 32, "long": 64}[target])
+
+
+def _integer_quotient(left: Any, right: Any) -> Any:
+    # Java truncates towards zero. Z3 integer division rounds differently.
+    magnitude = z3.Abs(left) / z3.Abs(right)
+    return z3.If((left < 0) == (right < 0), magnitude, -magnitude)
+
+
 def _java_literal(node: Any, source: bytes) -> Any | None:
     node_type = node.type
     raw = _node_text(node, source)
@@ -974,11 +1045,11 @@ def _java_literal(node: Any, source: bytes) -> Any | None:
         return None
     try:
         if text.startswith(("0x", "0X")):
-            return z3.IntVal(int(text[2:], 16))
+            return _signed_integer(z3.IntVal(int(text[2:], 16)), _java_integral_width(node, source))
         if text.startswith(("0b", "0B")):
-            return z3.IntVal(int(text[2:], 2))
+            return _signed_integer(z3.IntVal(int(text[2:], 2)), _java_integral_width(node, source))
         if len(text) > 1 and text.startswith("0") and text.isdigit():
-            return z3.IntVal(int(text, 8))
+            return _signed_integer(z3.IntVal(int(text, 8)), _java_integral_width(node, source))
         if text.isdigit() or (text.startswith("-") and text[1:].isdigit()):
             return z3.IntVal(int(text))
     except ValueError:
@@ -1336,7 +1407,7 @@ def _translate_method_invocation(
                 expected_sort=arg_sort, unsupported=unsupported, axioms=axioms,
             )
             if z3.is_int(val):
-                return z3.If(val >= 0, val, -val)
+                return _signed_integer(z3.Abs(val), _java_integral_width(args[0], source))
             if z3.is_real(val):
                 return z3.If(val >= z3.RealVal(0), val, -val)
             return None
@@ -2015,15 +2086,17 @@ def _java_expression(
                     if symbol == ">=":
                         return l_al >= r_al
                     if symbol == "+":
-                        return l_al + r_al
+                        return _signed_integer(l_al + r_al, _java_integral_width(node, source))
                     if symbol == "-":
-                        return l_al - r_al
+                        return _signed_integer(l_al - r_al, _java_integral_width(node, source))
                     if symbol == "*":
-                        return l_al * r_al
+                        return _signed_integer(l_al * r_al, _java_integral_width(node, source))
                     if symbol == "/":
+                        if z3.is_int(l_al) and z3.is_int(r_al):
+                            return _signed_integer(_integer_quotient(l_al, r_al), _java_integral_width(node, source))
                         return l_al / r_al
             if symbol == "%" and z3.is_int(left_value) and z3.is_int(right_value):
-                return left_value % right_value
+                return left_value - right_value * _integer_quotient(left_value, right_value)
         except (TypeError, z3.Z3Exception):
             return _java_atom(
                 node, source, atoms, variables, occurrence, result_sort, unsupported
@@ -2055,7 +2128,7 @@ def _java_expression(
             if symbol == "!" and z3.is_bool(value):
                 return z3.Not(value)
             if symbol == "-" and (z3.is_int(value) or z3.is_real(value)):
-                return -value
+                return _signed_integer(-value, _java_integral_width(node, source))
             if symbol == "+" and (z3.is_int(value) or z3.is_real(value)):
                 return value
             if symbol == "~" and z3.is_int(value):
@@ -2073,13 +2146,6 @@ def _java_expression(
         if expression is not None:
             target_sort = _java_sort_hint(node, source) or result_sort
             inner_sort = _infer_sort(expression, source, variables, occurrence)
-            if target_sort == "int" and inner_sort == "real":
-                inner_val = _java_expression(
-                    expression, source, atoms, variables, occurrence,
-                    expected_sort="real", unsupported=unsupported, axioms=axioms,
-                )
-                if z3.is_real(inner_val):
-                    return z3.ToInt(inner_val)
             value = _java_expression(
                 expression,
                 source,
@@ -2092,8 +2158,9 @@ def _java_expression(
             )
             if target_sort == "real" and z3.is_int(value):
                 return z3.ToReal(value)
-            if target_sort == "int" and z3.is_real(value):
-                return z3.ToInt(value)
+            target = _node_text(cast_type, source) if cast_type else ""
+            if target in {"byte", "char", "short", "int", "long"} and z3.is_arith(value):
+                return _integer_cast(value, target)
             return value
     return _java_atom(
         node, source, atoms, variables, occurrence, result_sort, unsupported
@@ -2296,7 +2363,7 @@ def _solve_formula(
     }
 
 
-def _constraint_quality(evidence: list[dict[str, Any]]) -> dict[str, Any]:
+def _constraint_quality(evidence: list[dict[str, Any]], *, require_exact: bool = False) -> dict[str, Any]:
     constraints = [item for item in evidence if item.get("constraint_type")]
     exact = [
         item
@@ -2310,7 +2377,7 @@ def _constraint_quality(evidence: list[dict[str, Any]]) -> dict[str, Any]:
         "exact_source_constraint_count": len(exact),
         "abstracted_constraint_count": len(abstracted),
         "has_abstracted_fallback": bool(abstracted),
-        "sufficient_for_confirmation": bool(constraints),
+        "sufficient_for_confirmation": bool(constraints) and (not require_exact or not abstracted),
     }
 
 
@@ -2619,7 +2686,7 @@ def _root_cause_test(buggy: dict[str, Any], patched: dict[str, Any], units: list
                 patched, path, units, patched=True
             ):
                 reachability = _path_is_sat(patched, path)
-                quality = _constraint_quality(reachability.get("edge_constraints", []))
+                quality = _constraint_quality(reachability.get("edge_constraints", []), require_exact=True)
                 if not reachability.get("sat", False):
                     continue
                 if not quality["sufficient_for_confirmation"]:

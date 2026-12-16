@@ -693,6 +693,12 @@ class ExperimentRunner:
             run_fingerprint=fingerprint,
             output_tail=command_result.output[-12000:],
         ).to_dict()
+        if execution_status == "failed":
+            report = checkout / "failing_tests"
+            if report.is_file():
+                digest = _failure_report_digest(report.read_bytes())
+                if digest:
+                    result["failure_report_sha256"] = digest
         _write_log(
             output_dir / "test-logs" / f"{stem}.log",
             command_result.stdout,
@@ -700,3 +706,17 @@ class ExperimentRunner:
         )
         write_json_gz(result_file, result)
         return result
+
+
+def _failure_report_digest(report: bytes) -> str | None:
+    """A list of test names alone cannot establish identical failures."""
+    lines = report.splitlines()
+    if not lines or not lines[0].startswith(b"--- "):
+        return None
+    for index, line in enumerate(lines):
+        if line.startswith(b"--- ") and (
+            index + 1 == len(lines) or not lines[index + 1].strip()
+            or lines[index + 1].startswith(b"--- ")
+        ):
+            return None
+    return hashlib.sha256(report).hexdigest()
